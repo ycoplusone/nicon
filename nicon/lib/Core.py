@@ -62,7 +62,7 @@ class Core:
         txt = '' if txt == 'nan' else txt
         for n in txt:
             #pyautogui.press(n)
-            keyboard.write(n)  # 키보드 입력 
+            keyboard.write(n, exact=False)  # 키보드 입력 
             time.sleep( wait_sec ) #글자 입력간 대기 
     
     def fnkey(self , txt : str , cnt : int , wait_sec:float ):
