@@ -14,13 +14,15 @@
 사용법:
   python barcode_input.py            # 전체 실행
   python barcode_input.py --limit 1  # 1건만 테스트
-중단: 마우스를 화면 왼쪽 위 모서리로 이동 (pyautogui FAILSAFE) 또는 Ctrl+C
+중단: ESC 키 (어느 창에서든 가능) / 마우스를 화면 왼쪽 위 모서리로 이동 / Ctrl+C
 결과가 성공/중복/확인필요 인 바코드는 건너뛰므로 중단 후 다시 실행하면 이어서 진행됨.
 (오류/비밀번호실패 는 다시 시도)
 ※ 실행 중 클립보드 내용이 덮어써집니다.
 """
 import argparse
 import csv
+import ctypes
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -60,6 +62,38 @@ pyautogui.PAUSE = 0.05
 
 class NotFound(Exception):
     pass
+
+
+# ---------- ESC 키로 중단 ----------
+class Stopped(Exception):
+    pass
+
+
+STOP = threading.Event()
+VK_ESCAPE = 0x1B
+
+
+def _esc_watcher():
+    """어느 창이 활성화되어 있든 ESC 가 눌리면 STOP 설정 (Windows 전역 키 상태 확인)."""
+    get_key = ctypes.windll.user32.GetAsyncKeyState
+    get_key(VK_ESCAPE)  # 실행 전에 눌렸던 기록은 버림
+    while not STOP.is_set():
+        # 0x8000: 지금 눌려 있음 / 0x0001: 지난 확인 이후 눌렸다 뗌 (짧게 눌러도 감지)
+        if get_key(VK_ESCAPE) & 0x8001:
+            STOP.set()
+            return
+        time.sleep(0.03)
+
+
+def wait(sec: float):
+    """time.sleep 대신 사용. 대기 중 ESC 가 눌리면 즉시 Stopped 발생."""
+    if STOP.wait(sec):
+        raise Stopped
+
+
+def check_stop():
+    if STOP.is_set():
+        raise Stopped
 
 
 _templates = {}
@@ -110,20 +144,22 @@ def locate(name: str, timeout: float = FIND_TIMEOUT):
         score, pos = best_match(screen, tmpl)
         if score >= CONFIDENCE:
             return pos
-        time.sleep(0.3)
+        wait(0.3)
     raise NotFound(f"{name} (최고 유사도 {score:.2f})")
 
 
 def click(name: str, times: int = 1):
     for _ in range(times):
         # 키패드가 클릭마다 재배열될 수 있으므로 매번 다시 찾음
+        check_stop()
         x, y = locate(name)
         pyautogui.click(x, y)
-        time.sleep(CLICK_GAP)
+        wait(CLICK_GAP)
 
 
 def copy_page_text(timeout: float = 2.0) -> str:
     """왼쪽 절반 중간 클릭 → Ctrl+A → Ctrl+C 로 브라우저 페이지 텍스트를 가져옴."""
+    check_stop()
     w, h = pyautogui.size()
     pyautogui.click(int(w * TEXT_CLICK_POS[0]), int(h * TEXT_CLICK_POS[1]))
     pyperclip.copy("")  # 이전 클립보드 내용과 구분하기 위해 비움
@@ -134,7 +170,7 @@ def copy_page_text(timeout: float = 2.0) -> str:
         text = pyperclip.paste()
         if text:
             return text
-        time.sleep(0.1)
+        wait(0.1)
     return ""
 
 
@@ -216,24 +252,36 @@ def main():
         todo = todo[: args.limit]
     print(f"처리 대상 {len(todo)}건 (이미 처리된 {skipped}건 제외)")
 
+    threading.Thread(target=_esc_watcher, daemon=True).start()
     print(f"{args.delay}초 후 시작합니다. 브라우저를 주 모니터 왼쪽 절반에 띄워두세요.")
-    time.sleep(args.delay)
+    print("중단: ESC 키")
+    try:
+        wait(args.delay)
+        run(todo)
+    except Stopped:
+        print("\n\nESC 입력 → 중단했습니다. 진행 중이던 바코드는 기록되지 않아 다음 실행 때 다시 시도합니다.")
+        return
 
+    print(f"\n완료. 결과: {INPUT_CSV} (결과 열), 상세: {RESULT_CSV}")
+
+
+def run(todo):
     for i, (fname, code) in enumerate(todo, 1):
+        check_stop()
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         print(f"[{i}/{len(todo)}] {code}", end=" ... ", flush=True)
         try:
             click("ninput.png")
             pyautogui.hotkey("ctrl", "a")
             pyautogui.write(code, interval=0.01)
-            time.sleep(CLICK_GAP)
+            wait(CLICK_GAP)
 
             click("nsubmit.png")
             click("n8.png", 2)
             click("n9.png", 2)
             click("n0.png", 2)
 
-            time.sleep(RESULT_WAIT)
+            wait(RESULT_WAIT)
             text = copy_page_text()
             flat = " ".join(text.split())  # CSV 한 칸에 들어가도록 줄바꿈 제거
 
@@ -254,10 +302,9 @@ def main():
             update_barcode_csv(code, "오류")
             print(f"오류 ({e} 못 찾음)")
 
+        check_stop()
         pyautogui.press("f5")
-        time.sleep(REFRESH_WAIT)
-
-    print(f"\n완료. 결과: {INPUT_CSV} (결과 열), 상세: {RESULT_CSV}")
+        wait(REFRESH_WAIT)
 
 
 if __name__ == "__main__":
